@@ -88,7 +88,8 @@ decision, see [ARCHITECTURE.md](./ARCHITECTURE.md).
 | Terminal UI    | `rich`                                              |
 | Containers     | Docker (multi-stage, non-root), Docker Compose      |
 | Observability  | Prometheus, Grafana, Alertmanager, node-exporter, cAdvisor |
-| IaC            | Terraform (`hetznercloud/hcloud`) + cloud-init      |
+| IaC            | Terraform (`hetznercloud/hcloud`)                   |
+| Config mgmt    | Ansible (OS hardening, Docker, compose deploy)      |
 | CI/CD          | GitHub Actions, GHCR, Trivy, Hadolint, Dependabot   |
 | Quality        | `ruff`, `mypy`, `pytest` + coverage, pre-commit, gitleaks |
 
@@ -103,7 +104,8 @@ src/cpp_core/          C++17 order book extension (crypto_core) + CMake build
 benchmarks/            l2Book record/replay benchmark (Python vs C++)
 tests/                 pytest suite
 monitoring/            Prometheus, alert rules, Alertmanager, Grafana provisioning
-infra/terraform/       Hetzner Cloud IaC + cloud-init
+infra/terraform/       Hetzner Cloud IaC (server, firewall, SSH key, data volume)
+ansible/               OS configuration + application deployment (site.yml)
 docs/                  ADRs, the alert runbook and cpp_core.md
 Dockerfile, docker-compose.yml, Makefile
 ```
@@ -189,6 +191,7 @@ make help                    # all shortcuts (Git Bash / WSL / Linux)
 
 CI (`.github/workflows/ci.yml`) runs lint, mypy, builds the C++ extension, a Python
 3.11/3.12 test matrix with coverage, compose/Prometheus/Alertmanager config validation, `terraform validate`,
+`ansible-lint`,
 Hadolint + Trivy scans, then builds, smoke-tests and pushes the image to
 `ghcr.io/ad1xon/crypto-bot` (tags: `sha-<short>`, `latest`, semver on `v*` tags).
 
@@ -196,26 +199,38 @@ Hadolint + Trivy scans, then builds, smoke-tests and pushes the image to
 
 ## Deployment (Hetzner Cloud)
 
+Terraform creates the cloud resources; Ansible configures the OS and deploys the stack
+([ADR-0004](./docs/adr/0004-terraform-ansible-separation.md)). Ansible needs a Linux/macOS
+control node; on Windows run the `make` targets from WSL.
+
 ```bash
+# 1. Infrastructure
 cd infra/terraform
 cp terraform.tfvars.example terraform.tfvars      # set admin_cidrs to your IP
 $env:TF_VAR_hcloud_token = "<token>"               # bash: export TF_VAR_hcloud_token=...
 terraform init
 terraform plan -out=tfplan
 terraform apply tfplan
+cd ../..
 
-scp ../../.env deploy@$(terraform output -raw server_ipv4):/opt/crypto-quant/.env
-ssh deploy@<ip> "cd /opt/crypto-quant && docker compose --env-file .env --env-file .compose.env --profile monitoring up -d"
+# 2. OS + application (WSL / Linux). .env and secrets/discord_webhook_url are copied from the repo root.
+pip install "ansible-core==2.21.6"
+make ansible-deps
+make ansible-inventory                             # writes ansible/inventory.ini from terraform outputs
+make ansible-bootstrap                             # first run only: as root, then disables root login
+make ansible-converge                              # any later OS/config change, as deploy, idempotent
 
-terraform output grafana_tunnel                    # SSH tunnel to Grafana/Prometheus
+terraform -chdir=infra/terraform output grafana_tunnel   # SSH tunnel to Grafana/Prometheus
 ```
 
-Subsequent releases: GitHub Actions -> *Deploy* workflow (manual, `production`
-environment approval, health-verified). Alerts and responses: [docs/RUNBOOK.md](./docs/RUNBOOK.md).
+Releases: GitHub Actions -> *Deploy* workflow (manual, `production` environment approval),
+which runs `site.yml --tags app -e image_tag=<tag>` and waits for healthchecks. Locally:
+`make ansible-deploy TAG=sha-1a2b3c4`. Alerts and responses: [docs/RUNBOOK.md](./docs/RUNBOOK.md).
 
 Why Compose and not Kubernetes: [ADR-0001](./docs/adr/0001-docker-compose-over-kubernetes.md).
 Monitoring design: [ADR-0002](./docs/adr/0002-prometheus-grafana-observability.md).
-Infrastructure: [ADR-0003](./docs/adr/0003-hetzner-terraform-infrastructure.md).
+Infrastructure: [ADR-0003](./docs/adr/0003-hetzner-terraform-infrastructure.md),
+[ADR-0004](./docs/adr/0004-terraform-ansible-separation.md).
 
 ---
 
