@@ -1,9 +1,9 @@
 name: Deploy
 
-# Manual, gated deployment to the Hetzner host provisioned by infra/terraform.
-# Requires the "production" environment (add required reviewers in repo settings) with secrets:
+# Manual release: ansible/site.yml --tags app (sync config, pull, restart, wait for healthchecks).
+# "production" environment secrets:
 #   DEPLOY_HOST     - server IPv4 (terraform output server_ipv4)
-#   DEPLOY_SSH_KEY  - private key matching ssh_public_key_path
+#   DEPLOY_SSH_KEY  - private key of the deploy user
 on:
   workflow_dispatch:
     inputs:
@@ -23,8 +23,21 @@ jobs:
   deploy:
     runs-on: ubuntu-latest
     environment: production
+    defaults:
+      run:
+        working-directory: ansible
     steps:
-      - name: Configure SSH
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install Ansible
+        run: |
+          pip install "ansible-core==2.21.6"
+          ansible-galaxy collection install -r requirements.yml
+
+      - name: Configure SSH and inventory
         env:
           SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
           HOST: ${{ secrets.DEPLOY_HOST }}
@@ -32,32 +45,11 @@ jobs:
           mkdir -p ~/.ssh
           echo "$SSH_KEY" > ~/.ssh/id_ed25519
           chmod 600 ~/.ssh/id_ed25519
-          ssh-keyscan -H "$HOST" >> ~/.ssh/known_hosts
+          printf '[bot]\n%s\n' "$HOST" > inventory.ci.ini
 
-      - name: Pull & restart stack
+      - name: Deploy release
         env:
-          HOST: ${{ secrets.DEPLOY_HOST }}
           IMAGE_TAG: ${{ inputs.image_tag }}
         run: |
-          ssh deploy@"$HOST" bash -s <<EOF
-          set -euo pipefail
-          cd /opt/crypto-quant
-          git fetch --quiet origin && git checkout --quiet origin/main
-          export IMAGE_TAG='${IMAGE_TAG}'
-          COMPOSE="docker compose --env-file .env --env-file .compose.env --profile monitoring"
-          \$COMPOSE pull bot gex-collector
-          \$COMPOSE up -d --remove-orphans
-          docker image prune -f
-          EOF
-
-      - name: Wait for healthy containers
-        env:
-          HOST: ${{ secrets.DEPLOY_HOST }}
-        run: |
-          for i in $(seq 1 30); do
-            status=$(ssh deploy@"$HOST" "docker inspect -f '{{.State.Health.Status}}' crypto-quant-bot-1 crypto-quant-gex-collector-1" | sort -u | tr '\n' ' ')
-            echo "attempt $i: $status"
-            [ "$status" = "healthy " ] && exit 0
-            sleep 10
-          done
-          echo "Containers did not become healthy" && exit 1
+          ansible-playbook site.yml -i inventory.ci.ini --tags app \
+            --private-key ~/.ssh/id_ed25519 -e "image_tag=${IMAGE_TAG}"
