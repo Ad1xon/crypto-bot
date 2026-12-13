@@ -1,6 +1,7 @@
 # ADR-0003: Terraform-managed single Hetzner VM with a persistent data volume
 
-- **Status:** Accepted
+- **Status:** Accepted; cloud-init first-boot configuration superseded by
+  [ADR-0004](./0004-terraform-ansible-separation.md) (OS configuration moved to Ansible)
 - **Date:** 2026-10-29
 
 ## Context
