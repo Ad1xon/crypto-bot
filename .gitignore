@@ -33,3 +33,7 @@ secrets/*
 !*.tfvars.example
 tfplan
 crash.log
+
+# Ansible
+ansible/inventory.ci.ini
+*.retry

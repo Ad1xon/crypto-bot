@@ -1,0 +1,418 @@
+---
+# Host setup + deployment for the Hetzner VM (docs/adr/0004).
+#
+#   fresh VM:  ansible-playbook site.yml -e ansible_user=root
+#   converge:  ansible-playbook site.yml
+#   release:   ansible-playbook site.yml --tags app -e image_tag=sha-abc1234
+
+- name: Preflight
+  hosts: bot
+  gather_facts: false
+  tags: [always]
+  tasks:
+    - name: Inventory points at a real host
+      ansible.builtin.assert:
+        that: "'<' not in (ansible_host | default(inventory_hostname))"
+        fail_msg: >-
+          inventory.ini still contains placeholders. Generate it with:
+          terraform -chdir=../infra/terraform output -raw ansible_inventory > inventory.ini
+        quiet: true
+
+- name: Base OS, storage and Docker
+  hosts: bot
+  become: true
+  tags: [base]
+  tasks:
+    - name: Upgrade installed packages
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600
+        upgrade: safe
+
+    - name: Install prerequisites
+      ansible.builtin.apt:
+        name:
+          - ca-certificates
+          - curl
+          - fail2ban
+          - python3-debian # deb822_repository
+          - unattended-upgrades
+        state: present
+
+    - name: Enable unattended security upgrades
+      ansible.builtin.copy:
+        dest: /etc/apt/apt.conf.d/20auto-upgrades
+        content: |
+          APT::Periodic::Update-Package-Lists "1";
+          APT::Periodic::Unattended-Upgrade "1";
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Enable fail2ban
+      ansible.builtin.systemd_service:
+        name: fail2ban
+        enabled: true
+        state: started
+
+    - name: Create deploy user
+      ansible.builtin.user:
+        name: "{{ deploy_user }}"
+        shell: /bin/bash
+        groups: [sudo]
+        append: true
+
+    - name: Authorize deploy SSH key
+      ansible.posix.authorized_key:
+        user: "{{ deploy_user }}"
+        key: "{{ lookup('ansible.builtin.file', deploy_ssh_public_key_path | expanduser) }}"
+        exclusive: false
+
+    - name: Grant deploy user passwordless sudo
+      ansible.builtin.copy:
+        dest: /etc/sudoers.d/90-deploy
+        content: "{{ deploy_user }} ALL=(ALL) NOPASSWD:ALL\n"
+        owner: root
+        group: root
+        mode: "0440"
+        validate: visudo -cf %s
+
+    - name: Create swap file
+      ansible.builtin.command:
+        cmd: fallocate -l {{ swap_size }} {{ swap_file }}
+        creates: "{{ swap_file }}"
+
+    - name: Restrict swap file permissions
+      ansible.builtin.file:
+        path: "{{ swap_file }}"
+        owner: root
+        group: root
+        mode: "0600"
+
+    - name: Read active swap devices
+      ansible.builtin.command: swapon --show=NAME --noheadings
+      register: swap_active
+      changed_when: false
+
+    - name: Initialise and enable swap file
+      ansible.builtin.shell: mkswap {{ swap_file }} && swapon {{ swap_file }}
+      when: swap_file not in swap_active.stdout_lines
+      changed_when: true
+
+    - name: Persist swap in fstab
+      ansible.builtin.lineinfile:
+        path: /etc/fstab
+        line: "{{ swap_file }} none swap sw 0 0"
+
+    - name: Data volume device is set
+      ansible.builtin.assert:
+        that: data_volume_device is defined and data_volume_device is match('/dev/')
+        fail_msg: "data_volume_device must be the Terraform output data_volume_device (/dev/disk/by-id/...)."
+        quiet: true
+      tags: [storage]
+
+    - name: Wait for the Hetzner volume to be attached
+      ansible.builtin.wait_for:
+        path: "{{ data_volume_device }}"
+        timeout: 120
+      tags: [storage]
+
+    # already ext4 (formatted by Hetzner); nofail = still boots if detached
+    - name: Mount data volume
+      ansible.posix.mount:
+        path: "{{ data_mount }}"
+        src: "{{ data_volume_device }}"
+        fstype: ext4
+        opts: discard,nofail,defaults
+        state: mounted
+      tags: [storage]
+
+    - name: Create data directories writable by the container user
+      ansible.builtin.file:
+        path: "{{ data_mount }}/{{ item }}"
+        state: directory
+        owner: "{{ app_uid }}"
+        group: "{{ app_uid }}"
+        mode: "0755"
+      loop: [ticks, logs]
+      tags: [storage]
+
+    - name: Create apt keyring directory
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      tags: [docker]
+
+    - name: Add Docker apt signing key
+      ansible.builtin.get_url:
+        url: https://download.docker.com/linux/ubuntu/gpg
+        dest: /etc/apt/keyrings/docker.asc
+        owner: root
+        group: root
+        mode: "0644"
+      tags: [docker]
+
+    # leftover from get.docker.com, duplicates docker.sources
+    - name: Remove legacy Docker apt source
+      ansible.builtin.file:
+        path: /etc/apt/sources.list.d/docker.list
+        state: absent
+      notify: Update apt cache
+      tags: [docker]
+
+    - name: Add Docker apt repository
+      ansible.builtin.deb822_repository:
+        name: docker
+        types: deb
+        uris: https://download.docker.com/linux/ubuntu
+        suites: "{{ ansible_facts['distribution_release'] }}"
+        components: stable
+        architectures: "{{ docker_arch_map[ansible_facts['architecture']] }}"
+        signed_by: /etc/apt/keyrings/docker.asc
+        state: present
+      notify: Update apt cache
+      tags: [docker]
+
+    - name: Refresh apt cache before installing Docker
+      ansible.builtin.meta: flush_handlers
+      tags: [docker]
+
+    - name: Create Docker config directory
+      ansible.builtin.file:
+        path: /etc/docker
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      tags: [docker]
+
+    # before the install so the first daemon start already has log rotation
+    - name: Configure Docker daemon
+      ansible.builtin.template:
+        src: docker-daemon.json.j2
+        dest: /etc/docker/daemon.json
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Restart docker
+      tags: [docker]
+
+    - name: Install Docker Engine and Compose plugin
+      ansible.builtin.apt:
+        name:
+          - docker-ce
+          - docker-ce-cli
+          - containerd.io
+          - docker-buildx-plugin
+          - docker-compose-plugin
+        state: present
+      tags: [docker]
+
+    - name: Enable Docker
+      ansible.builtin.systemd_service:
+        name: docker
+        enabled: true
+        state: started
+      tags: [docker]
+
+    - name: Allow deploy user to run docker
+      ansible.builtin.user:
+        name: "{{ deploy_user }}"
+        groups: [docker]
+        append: true
+      tags: [docker]
+
+  handlers:
+    - name: Update apt cache
+      ansible.builtin.apt:
+        update_cache: true
+
+    # containers keep running (live-restore)
+    - name: Restart docker
+      ansible.builtin.systemd_service:
+        name: docker
+        state: restarted
+
+- name: Deploy application stack
+  hosts: bot
+  become: true
+  gather_facts: false
+  tags: [app]
+  vars:
+    env_local: "{{ repo_root }}/.env"
+    webhook_local: "{{ repo_root }}/secrets/discord_webhook_url"
+    compose_env_files:
+      - "{{ app_dir }}/.env"
+      - "{{ app_dir }}/.compose.env"
+  tasks:
+    - name: Create application directories
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: "{{ deploy_user }}"
+        group: "{{ deploy_user }}"
+        mode: "{{ item.mode }}"
+      loop:
+        - { path: "{{ app_dir }}", mode: "0755" }
+        - { path: "{{ app_dir }}/secrets", mode: "0700" }
+
+    - name: Copy docker-compose.yml
+      ansible.builtin.copy:
+        src: "{{ repo_root }}/docker-compose.yml"
+        dest: "{{ app_dir }}/docker-compose.yml"
+        owner: "{{ deploy_user }}"
+        group: "{{ deploy_user }}"
+        mode: "0644"
+
+    # o+r: prometheus/alertmanager run as nobody, grafana as 472
+    - name: Copy observability configs (Prometheus, Alertmanager, Grafana)
+      ansible.builtin.copy:
+        src: "{{ repo_root }}/monitoring/"
+        dest: "{{ app_dir }}/monitoring/"
+        owner: "{{ deploy_user }}"
+        group: "{{ deploy_user }}"
+        mode: u=rwX,g=rX,o=rX
+      notify: Restart monitoring stack
+
+    - name: Copy .env from the control node
+      ansible.builtin.copy:
+        src: "{{ env_local }}"
+        dest: "{{ app_dir }}/.env"
+        owner: "{{ deploy_user }}"
+        group: "{{ deploy_user }}"
+        mode: "0600"
+      when: env_local is file
+      no_log: true
+
+    - name: Check .env on the host
+      ansible.builtin.stat:
+        path: "{{ app_dir }}/.env"
+      register: env_remote
+
+    - name: Host has an .env
+      ansible.builtin.assert:
+        that: env_remote.stat.exists
+        fail_msg: "{{ app_dir }}/.env is missing. Create .env in the repo root and re-run the playbook."
+        quiet: true
+
+    # skip the empty file `make up-all` creates locally
+    - name: Copy Discord webhook from the control node
+      ansible.builtin.copy:
+        src: "{{ webhook_local }}"
+        dest: "{{ app_dir }}/secrets/discord_webhook_url"
+        owner: "{{ deploy_user }}"
+        group: "{{ deploy_user }}"
+        mode: "0644"
+      when: webhook_local is file and lookup('ansible.builtin.file', webhook_local) | trim | length > 0
+      no_log: true
+
+    # compose won't start without the secret file; 0644 because alertmanager runs as nobody
+    - name: Ensure Discord webhook placeholder exists
+      ansible.builtin.copy:
+        content: ""
+        dest: "{{ app_dir }}/secrets/discord_webhook_url"
+        owner: "{{ deploy_user }}"
+        group: "{{ deploy_user }}"
+        mode: "0644"
+        force: false
+
+    - name: Read currently deployed compose env
+      ansible.builtin.slurp:
+        src: "{{ app_dir }}/.compose.env"
+      register: current_compose_env
+      failed_when: false
+
+    # without -e image_tag keep whatever is deployed, don't fall back to latest
+    - name: Resolve image tag
+      ansible.builtin.set_fact:
+        app_image_tag: "{{ image_tag | default(deployed_tag, true) }}"
+      vars:
+        deployed_tag: >-
+          {{ (current_compose_env.content | default('') | b64decode).splitlines()
+             | select('match', 'IMAGE_TAG=') | map('regex_replace', '^IMAGE_TAG=', '') | map('trim')
+             | list | first | default('latest', true) }}
+
+    # goes into .compose.env, so no newlines / extra vars
+    - name: Image tag is a valid Docker tag
+      ansible.builtin.assert:
+        that: app_image_tag is match('^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$')
+        fail_msg: "Invalid image_tag '{{ app_image_tag }}'."
+        quiet: true
+
+    - name: Write host-specific compose env
+      ansible.builtin.template:
+        src: compose.env.j2
+        dest: "{{ app_dir }}/.compose.env"
+        owner: "{{ deploy_user }}"
+        group: "{{ deploy_user }}"
+        mode: "0644"
+
+    - name: Start the stack and wait for healthchecks
+      community.docker.docker_compose_v2:
+        project_src: "{{ app_dir }}"
+        env_files: "{{ compose_env_files }}"
+        profiles: "{{ compose_profiles }}"
+        pull: always
+        remove_orphans: true
+        state: present
+        wait: true
+        wait_timeout: 300
+
+    - name: Remove dangling images
+      ansible.builtin.command: docker image prune -f
+      register: image_prune
+      changed_when: "'Total reclaimed space: 0B' not in image_prune.stdout"
+
+  handlers:
+    # `compose up` doesn't notice changes in bind-mounted configs
+    - name: Restart monitoring stack
+      community.docker.docker_compose_v2:
+        project_src: "{{ app_dir }}"
+        env_files: "{{ compose_env_files }}"
+        profiles: "{{ compose_profiles }}"
+        services: [prometheus, alertmanager, grafana]
+        state: restarted
+
+# last, because the bootstrap run connects as root
+- name: Lock down SSH
+  hosts: bot
+  become: true
+  gather_facts: false
+  tags: [ssh]
+  tasks:
+    - name: Check deploy user's authorized keys
+      ansible.builtin.stat:
+        path: "/home/{{ deploy_user }}/.ssh/authorized_keys"
+      register: deploy_keys
+
+    - name: Deploy user can log in before root is locked out
+      ansible.builtin.assert:
+        that: deploy_keys.stat.exists and deploy_keys.stat.size > 0
+        fail_msg: "{{ deploy_user }} has no authorized_keys; run the base play first or you will be locked out."
+        quiet: true
+
+    - name: Remove legacy cloud-init SSH hardening file
+      ansible.builtin.file:
+        path: /etc/ssh/sshd_config.d/99-hardening.conf
+        state: absent
+      notify: Restart ssh
+
+    - name: Harden sshd (key-only auth, no root)
+      ansible.builtin.template:
+        src: sshd-hardening.conf.j2
+        dest: /etc/ssh/sshd_config.d/00-hardening.conf
+        owner: root
+        group: root
+        mode: "0644"
+        validate: /usr/sbin/sshd -t -f %s
+      notify: Restart ssh
+
+  handlers:
+    # open sessions survive the restart
+    - name: Restart ssh
+      ansible.builtin.systemd_service:
+        name: ssh
+        state: restarted
