@@ -1,0 +1,39 @@
+# Local stand-in for the Hetzner VM, for testing ansible/site.yml.
+# Same starting point as a fresh hcloud server: Ubuntu 24.04, your key on root,
+# a blank ext4 data disk (/dev/sdb) instead of the Hetzner volume.
+#
+#   vagrant up
+#   cd ../../ansible && ansible-playbook -i inventory.vagrant.ini site.yml -e ansible_user=root
+#   vagrant destroy -f    # back to a fresh VM
+
+pubkey_path = File.expand_path(ENV.fetch("CQ_SSH_PUBKEY", "~/.ssh/id_ed25519.pub"))
+abort "No SSH public key at #{pubkey_path} (ssh-keygen -t ed25519, or set CQ_SSH_PUBKEY)" unless File.exist?(pubkey_path)
+
+data_disk = File.join(__dir__, ".vagrant", "data.vdi")
+
+Vagrant.configure("2") do |config|
+  config.vm.box = "bento/ubuntu-24.04"
+  config.vm.hostname = "crypto-quant-test"
+  config.vm.network "private_network", ip: "192.168.56.10"
+  config.vm.synced_folder ".", "/vagrant", disabled: true
+  # VirtualBox on top of Hyper-V (WSL2/Docker Desktop enabled) boots in minutes, not seconds
+  config.vm.boot_timeout = 1200
+
+  config.vm.provider "virtualbox" do |vb|
+    vb.name = "crypto-quant-test"
+    vb.memory = 4096
+    vb.cpus = 2
+    # deleted together with the VM on `vagrant destroy`
+    vb.customize ["createmedium", "disk", "--filename", data_disk, "--size", 10 * 1024] unless File.exist?(data_disk)
+    vb.customize ["storageattach", :id, "--storagectl", "SATA Controller", "--port", 1, "--device", 0,
+                  "--type", "hdd", "--medium", data_disk]
+  end
+
+  config.vm.provision "shell", env: { "PUBKEY" => File.read(pubkey_path).strip }, inline: <<~SHELL
+    set -eu
+    blkid /dev/sdb >/dev/null || mkfs.ext4 -q /dev/sdb
+    install -d -m 700 /root/.ssh
+    grep -qxF "$PUBKEY" /root/.ssh/authorized_keys 2>/dev/null || echo "$PUBKEY" >> /root/.ssh/authorized_keys
+    chmod 600 /root/.ssh/authorized_keys
+  SHELL
+end
