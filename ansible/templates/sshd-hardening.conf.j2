@@ -1,0 +1,6 @@
+# Managed by Ansible. 00- so it loads before 50-cloud-init.conf (first value wins).
+PermitRootLogin no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+MaxAuthTries 3
+AllowUsers {{ ssh_allow_users | join(' ') }}
