@@ -62,18 +62,6 @@ variable "data_volume_size_gb" {
   }
 }
 
-variable "repo_url" {
-  description = "Git repository cloned onto the server (holds docker-compose.yml and monitoring config)."
-  type        = string
-  default     = "https://github.com/Ad1xon/crypto-bot.git"
-}
-
-variable "repo_ref" {
-  description = "Branch or tag checked out on first boot."
-  type        = string
-  default     = "main"
-}
-
 variable "enable_backups" {
   description = "Enable Hetzner daily server backups (+20% of server price)."
   type        = bool
