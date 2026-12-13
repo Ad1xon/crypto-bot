@@ -2,9 +2,12 @@
 COMPOSE      ?= docker compose
 TF_DIR       := infra/terraform
 IMAGE        ?= crypto-quant:local
+# ansible.cfg isn't auto-loaded from world-writable dirs (WSL /mnt/c)
+ANSIBLE      := cd ansible && ANSIBLE_CONFIG=$(CURDIR)/ansible/ansible.cfg
 
 .DEFAULT_GOAL := help
-.PHONY: help install lint format typecheck test cov docker-build up up-all down logs ps tf-init tf-plan tf-apply tf-fmt
+.PHONY: help install lint format typecheck test cov docker-build up up-all down logs ps tf-init tf-plan tf-apply tf-fmt \
+	ansible-deps ansible-inventory ansible-bootstrap ansible-converge ansible-deploy
 
 help: ## List targets
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-14s\033[0m %s\n", $$1, $$2}'
@@ -61,3 +64,18 @@ tf-plan: ## terraform plan (needs TF_VAR_hcloud_token)
 
 tf-apply: ## terraform apply saved plan
 	terraform -chdir=$(TF_DIR) apply tfplan
+
+ansible-deps: ## Install Ansible collections
+	$(ANSIBLE) ansible-galaxy collection install -r requirements.yml
+
+ansible-inventory: ## Write ansible/inventory.ini from Terraform outputs
+	terraform -chdir=$(TF_DIR) output -raw ansible_inventory > ansible/inventory.ini
+
+ansible-bootstrap: ## First run on a fresh VM (as root; disables root login at the end)
+	$(ANSIBLE) ansible-playbook site.yml -e ansible_user=root
+
+ansible-converge: ## Full idempotent run as deploy (OS + app)
+	$(ANSIBLE) ansible-playbook site.yml
+
+ansible-deploy: ## App release only, e.g. make ansible-deploy TAG=sha-1a2b3c4
+	$(ANSIBLE) ansible-playbook site.yml --tags app $(if $(TAG),-e image_tag=$(TAG))
