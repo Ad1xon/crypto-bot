@@ -8,6 +8,7 @@ locals {
   }
 }
 
+# Installed for root; only used by the Ansible bootstrap run.
 resource "hcloud_ssh_key" "deploy" {
   name       = "${local.name}-deploy"
   public_key = file(pathexpand(var.ssh_public_key_path))
@@ -63,15 +64,9 @@ resource "hcloud_server" "bot" {
     ipv6_enabled = true
   }
 
-  user_data = templatefile("${path.module}/cloud-init.yaml.tftpl", {
-    ssh_public_key = trimspace(file(pathexpand(var.ssh_public_key_path)))
-    volume_device  = hcloud_volume.data.linux_device
-    repo_url       = var.repo_url
-    repo_ref       = var.repo_ref
-  })
-
+  # OS config is done by Ansible (ADR-0004).
   lifecycle {
-    # cloud-init only runs on first boot; editing it must not silently replace the VM.
+    # user_data forces replacement - keeps hosts built with the old cloud-init.
     ignore_changes = [user_data, ssh_keys, image]
   }
 }
