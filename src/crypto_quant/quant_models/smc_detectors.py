@@ -6,6 +6,10 @@ row iteration — to preserve performance at tick-level data volumes.
 
 Absorption / Divergence logic
 ------------------------------
+``cvd_std`` and ``price_std`` below are trailing rolling standard deviations
+computed only from ticks before the current one, so a signal on row ``i``
+never depends on rows after ``i``.
+
 BULLISH_ABSORPTION
     CVD delta  < -z_threshold * cvd_std  (heavy aggressive sell flow)
     Price delta > -price_tolerance * price_std  (price holds / barely falls)
@@ -32,17 +36,6 @@ import pandas as pd
 
 _BULLISH_LABEL: Final[str] = "BULLISH_ABSORPTION"
 _BEARISH_LABEL: Final[str] = "BEARISH_ABSORPTION"
-_SIGNAL_COLUMNS: Final[list[str]] = [
-    "timestamp_ms",
-    "dt",
-    "price",
-    "cvd",
-    "ofi_smooth",
-    "price_delta",
-    "cvd_delta",
-    "signal",
-    "signal_ts",
-]
 
 
 class MicrostructureDetector:
@@ -50,8 +43,8 @@ class MicrostructureDetector:
 
     Responsibilities:
     - Smooth noisy raw OFI via a configurable rolling mean window.
-    - Detect CVD / Price divergences indicating institutional absorption.
-    - Collapse consecutive same-type signal clusters to one peak event each.
+    - Detect CVD / Price divergences where passive limit orders absorb taker flow.
+    - Collapse consecutive same-type signal clusters to their first row.
 
     All public methods accept and return DataFrames.  The class itself is
     stateless beyond the configuration parameters set at construction time,
@@ -92,9 +85,8 @@ class MicrostructureDetector:
         """Return a copy of *df* with an ``ofi_smooth`` column appended.
 
         Applies a causal rolling mean (``min_periods=1``) to the raw ``ofi``
-        column to suppress HFT noise without introducing future look-ahead
-        bias.  The smoothed series reacts to structural shifts within
-        ``ofi_smooth_window`` ticks while filtering tick-to-tick jitter.
+        column to filter tick-to-tick jitter.  Only past and current ticks are
+        used, so there is no look-ahead.
         """
         result: pd.DataFrame = df.copy()
         result["ofi_smooth"] = result["ofi"].rolling(window=self._ofi_smooth_window, min_periods=1).mean()
@@ -107,8 +99,9 @@ class MicrostructureDetector:
 
         1. Compute ``price_delta`` and ``cvd_delta`` as ``Series.diff(window)``
            — O(n) with no Python iteration.
-        2. Z-score-normalise each delta series against its own distribution so
-           thresholds are adaptive to the session's volatility regime.
+        2. Z-score-normalise each delta against the trailing rolling std of
+           the previous ``divergence_window`` deltas, so thresholds adapt to
+           the recent volatility regime without using future ticks.
         3. Apply boolean masks to identify bullish and bearish absorption rows.
         4. Tag each detected row with its signal label.
         5. Deduplicate consecutive same-type clusters (see
@@ -119,9 +112,8 @@ class MicrostructureDetector:
 
         Returns a DataFrame containing only the flagged signal rows.  Columns:
         ``timestamp_ms``, ``dt``, ``price``, ``cvd``, ``ofi_smooth``,
-        ``price_delta``, ``cvd_delta``, ``signal``, ``signal_ts``.  An empty
-        DataFrame with the same schema is returned when no signals are found
-        or when the delta distributions are degenerate (zero variance).
+        ``price_delta``, ``cvd_delta``, ``signal``, ``signal_ts``.  Rows without
+        enough history or with a zero trailing std never produce a signal.
 
         ``signal_ts`` is a ``time.perf_counter()`` monotonic stamp taken at the
         moment absorption signals are materialised — the start of the live
@@ -132,12 +124,10 @@ class MicrostructureDetector:
         price_delta: pd.Series = working["price"].diff(self._divergence_window)
         cvd_delta: pd.Series = working["cvd"].diff(self._divergence_window)
 
-        cvd_std: float = float(cvd_delta.std())
-        price_std: float = float(price_delta.std())
+        cvd_std: pd.Series = self._trailing_std(cvd_delta)
+        price_std: pd.Series = self._trailing_std(price_delta)
 
-        if cvd_std == 0.0 or price_std == 0.0:
-            return pd.DataFrame(columns=_SIGNAL_COLUMNS)
-
+        # NaN z-scores (warm-up, zero std) compare False, so those rows are never flagged.
         cvd_z: pd.Series = cvd_delta / cvd_std
         price_z: pd.Series = price_delta / price_std
 
@@ -167,13 +157,28 @@ class MicrostructureDetector:
             deduped["signal_ts"] = pd.Series(dtype=float)
         return deduped
 
+    def _trailing_std(self, delta: pd.Series) -> pd.Series:
+        """Rolling std of the previous ``divergence_window`` deltas, NaN where undefined.
+
+        ``shift(1)`` keeps the current delta out of its own threshold: a large
+        move would otherwise inflate the std it is compared against.  The live
+        engine keeps 150 ticks, so after ``diff(100)`` only ~50 deltas exist
+        there; ``min_periods`` of a fifth of the window (20 by default) keeps
+        live signals possible while still requiring some history.
+        """
+        window: int = self._divergence_window
+        std: pd.Series = delta.rolling(window=window, min_periods=max(2, window // 5)).std().shift(1)
+        return std.where(std > 0.0)
+
     def _deduplicate_signals(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Collapse consecutive same-type clusters into a single peak event.
+        """Collapse consecutive same-type clusters into their first row.
 
         Two adjacent rows belong to the same cluster when they are consecutive
         in the *original* DataFrame positional index (no gap) and share the
-        same signal label.  Within each cluster, the row with the largest
-        absolute ``cvd_delta`` is selected as the representative signal.
+        same signal label.  The first row of each cluster is kept: whether a
+        row starts a cluster depends only on the row before it, so the output
+        is known at that tick (picking e.g. the largest ``cvd_delta`` in the
+        cluster would need the ticks after it).
 
         This prevents a single prolonged absorption episode — which may span
         dozens of 100 ms ticks — from producing dozens of near-identical rows
@@ -184,9 +189,4 @@ class MicrostructureDetector:
 
         original_positions: pd.Series = df.index.to_series()
         is_new_cluster: pd.Series = (original_positions.diff().fillna(2) > 1) | df["signal"].ne(df["signal"].shift())
-        cluster_ids: pd.Series = is_new_cluster.cumsum()
-
-        peak_indices: pd.Series = (
-            df.assign(_cluster=cluster_ids).groupby("_cluster")["cvd_delta"].apply(lambda s: s.abs().idxmax())
-        )
-        return df.loc[peak_indices.to_numpy()]
+        return df.loc[is_new_cluster.to_numpy()]
