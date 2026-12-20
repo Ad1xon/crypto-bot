@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import pathlib
 import time
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -40,8 +41,9 @@ def clean_broker(tmp_path: pathlib.Path, mock_exchange: MagicMock) -> CCXTBroker
 class TestSignalTimestamp:
     def test_detector_stamps_signal_ts_on_absorption(self) -> None:
         n: int = 200
-        prices = [100.0] * 100 + [100.0] * 50 + [100.05] * 50
-        cvd = [0.0] * 100 + list(range(-50, 0)) + list(range(50))
+        # Small noise so the detector's trailing std is non-zero before the CVD ramp.
+        prices = [100.0 + 0.01 * math.sin(i) for i in range(150)] + [100.05] * 50
+        cvd = [math.sin(0.7 * i) for i in range(100)] + list(range(-50, 0)) + list(range(50))
         ofi = [0.1] * 150 + [-0.1] * 50
         df = pd.DataFrame(
             {

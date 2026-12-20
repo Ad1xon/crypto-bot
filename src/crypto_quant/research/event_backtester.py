@@ -7,7 +7,8 @@ entry signals, then gating entries through the shared SuperConfluenceFilter
 
 Anti-look-ahead guarantees
 --------------------------
-- Signals use ``Series.diff(window)`` which references only past ticks.
+- Signals use ``Series.diff(window)`` which references only past ticks, and
+  their z-score thresholds use a trailing rolling std of earlier ticks only.
 - On each tick the exit check runs *before* the entry check, preventing
   same-bar open-and-close fills.
 - Entry and exit prices are the exact tick prices at the moment of trigger —
