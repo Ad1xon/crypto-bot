@@ -652,7 +652,7 @@ def _parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
-    """Orchestrate data loading, signal generation, backtest loop, and reporting."""
+    """Load data, generate signals, run the backtest loop and print the report."""
     args = _parse_args()
 
     use_usdt_levels: bool = args.tp is not None or args.sl is not None

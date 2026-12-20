@@ -299,7 +299,7 @@ def build_figure(
 
 
 def main() -> None:
-    """Orchestrate data loading, merging, figure building, and browser launch."""
+    """Load and merge data, build the figure and open it in the browser."""
     print("Loading trade ticks ...")
     trades_df: pd.DataFrame = build_trades_frame(_DATA_DIR)
 

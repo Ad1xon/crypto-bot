@@ -9,8 +9,9 @@ analysis (CVD/OFI absorption) gated by Deribit Gamma Exposure, macro event
 blackout windows, and FinBERT sentiment scoring.
 
 The L2 order book, CVD and OFI are maintained by a small **C++17 extension**
-(`crypto_core`, pybind11) that is 2.4x faster per message than the original
-Python parsing on recorded mainnet data. See [docs/cpp_core.md](./docs/cpp_core.md).
+(`crypto_core`, pybind11) that parses and applies an `l2Book` message about 2.1x
+faster than the original Python parsing on recorded mainnet data. See
+[docs/cpp_core.md](./docs/cpp_core.md).
 
 Paper-trading by default. Live mode is a single env-var flip.
 
@@ -170,9 +171,10 @@ python -m crypto_quant.research.event_backtester --symbol btc
 The C++ extension is optional for local development: without it the streamer falls
 back to a pure-Python order book (and logs a warning). To build it (CMake + g++/clang,
 on Windows via WSL), see [docs/cpp_core.md](./docs/cpp_core.md#build-and-test). To
-compare both implementations on live data:
+compare both implementations on the bundled sample (offline) or on your own recording:
 
 ```bash
+python benchmarks/bench_orderbook.py run
 python benchmarks/bench_orderbook.py record --coins BTC ETH SOL --seconds 120
 python benchmarks/bench_orderbook.py run data/l2_recordings/l2book.jsonl
 ```
@@ -249,6 +251,18 @@ Infrastructure: [ADR-0003](./docs/adr/0003-hetzner-terraform-infrastructure.md),
 Paper trading. Live execution via `LIVE_MODE=True` targets Hyperliquid testnet
 by default (`USE_TESTNET=True`). Flip both flags only after validating the
 backtest Profit Factor on historical tick data.
+
+## Known Limitations
+
+- The `crypto_core` benchmark covers order book parsing/update per message only. It is
+  not end-to-end latency: `live_engine.py` still rebuilds a `pd.DataFrame` from the tick
+  window on every tick to run the detector, and that cost is not measured.
+- `hyperliquid_streamer.py` passes `top_imbalance` (best bid size minus best ask size) to
+  the signal engine as `ofi`. The multi-level OFI computed in C++ is not used by signals yet.
+- `event_backtester.py`: `TradeConfig` defaults to `slippage_bps=0.0` (the CLI passes
+  `SLIPPAGE_BPS`, 2 bps by default), slippage is a flat bps cost with no order book impact,
+  and the reported Sharpe ratio is per-trade (mean / std of trade PnL), not annualised.
+- Infrastructure is sized for a single VPS: one host, no failover, stop-then-start deploys.
 
 ## Disclaimer
 
