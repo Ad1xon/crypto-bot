@@ -24,6 +24,7 @@ OFI for all 20 levels, which would be too slow to do in Python on every update.
 | `src/cpp_core/CMakeLists.txt` | build, pulls pybind11 with FetchContent |
 | `src/crypto_quant/data_ingestion/order_book.py` | picks C++ or the Python fallback |
 | `benchmarks/bench_orderbook.py` | records l2Book messages and benchmarks both versions |
+| `benchmarks/l2book_sample.jsonl` | 30 recorded mainnet l2Book messages, so the benchmark runs offline |
 
 ## How it works
 
@@ -65,6 +66,8 @@ extension automatically.
 ## Benchmark
 
 ```bash
+python benchmarks/bench_orderbook.py run    # offline, uses benchmarks/l2book_sample.jsonl
+
 python benchmarks/bench_orderbook.py record --coins BTC ETH SOL --seconds 120
 python benchmarks/bench_orderbook.py run data/l2_recordings/l2book.jsonl
 ```
@@ -72,20 +75,33 @@ python benchmarks/bench_orderbook.py run data/l2_recordings/l2book.jsonl
 `record` saves raw `l2Book` messages from Hyperliquid mainnet (public, no API
 keys needed). `run` replays them through the old `_handle_orderbook` parsing,
 the Python fallback and `crypto_core`. It also checks that all three give the
-same best bid/ask for every message.
+same best bid/ask for every message. Without a path it uses the bundled sample
+(30 messages, 10 each for BTC/ETH/SOL, taken from a 2026-11-16 recording).
 
-Results on 288 messages (18 coins, ~3 min of mainnet data), 20 passes, Python
-3.11 in Docker (`python:3.11-slim-bookworm`) on a desktop x86_64 CPU:
+What is measured: the time to turn one already `json.loads`-ed `l2Book` message
+into an updated book (order book parsing/update latency). It is not end-to-end
+latency: websocket receive, JSON decoding, signal evaluation and order placement
+are not included.
 
-| implementation | mean [us] | p50 [us] | p99 [us] | speedup vs legacy |
+How: each pass replays the messages (repeated to ~20k per pass) through a fresh
+book and is timed as a whole, then divided by the number of messages. One
+warm-up pass is discarded, GC is off while timing, and 20 timed passes are run.
+Timing every message separately would add the timer's own overhead to each
+~4-8 us sample.
+
+Results on the bundled sample, 20 passes, Python 3.11.18 in Docker
+(`python:3.11-slim-bookworm`, WSL2) on an AMD Ryzen 7 5800HS:
+
+| implementation | median [us/msg] | min [us/msg] | max [us/msg] | speedup vs legacy (median) |
 |---|---:|---:|---:|---:|
-| legacy `_handle_orderbook` parsing | 9.90 | 8.91 | 23.86 | 1.0x |
-| Python fallback (`PyOrderBook`) | 12.11 | 11.20 | 25.37 | 0.8x |
-| `crypto_core` | 4.10 | 3.91 | 7.26 | 2.4x |
+| legacy `_handle_orderbook` parsing | 8.22 | 8.10 | 8.64 | 1.00x |
+| Python fallback (`PyOrderBook`) | 11.03 | 10.77 | 11.34 | 0.74x |
+| `crypto_core` | 3.93 | 3.81 | 5.19 | 2.09x |
 
-BBO mismatches between the three: 0.
+BBO mismatches between the three: 0. Two more runs on the sample gave 2.18x and
+2.12x, and the full 288-message recording (18 coins) gave 2.16x.
 
-- About 2.4x faster on average and about 3x lower p99, while also computing OFI
+- About 2.1x faster per message than the old parsing, while also computing OFI
   on all 20 levels (the Python versions don't).
 - Most of the remaining ~4 us is reading the Python dicts and strings that
   `json.loads` creates. The book update itself is a small part of it, so parsing
