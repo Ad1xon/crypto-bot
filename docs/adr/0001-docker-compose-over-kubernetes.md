@@ -9,8 +9,8 @@ The system is two long-running processes (trading bot, Deribit GEX collector)
 plus an optional monitoring stack, deployed to a single Hetzner VM. We need
 24/7 uptime, automatic restarts, reproducible deploys and observability.
 
-Kubernetes was evaluated because it is the industry default for container
-orchestration and would look strong on a CV.
+Kubernetes was evaluated because it is the common default for running
+containers. For one VM it mainly adds operational work and cost.
 
 ## Decision
 

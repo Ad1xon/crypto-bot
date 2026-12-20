@@ -22,7 +22,7 @@ class SentimentScore:
 
 
 class CryptoSentimentAnalyzer:
-    """Fetches crypto RSS feeds and performs professional NLP sentiment analysis using FinBERT."""
+    """Fetch crypto RSS headlines and score their sentiment with FinBERT."""
 
     def __init__(self, feeds: list[str] | None = None):
         self.feeds = feeds if feeds else _FEEDS

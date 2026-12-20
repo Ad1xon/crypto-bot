@@ -166,7 +166,7 @@ def _parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
-    """Orchestrate data loading, signal detection, and terminal report rendering."""
+    """Load data, detect signals and print the terminal report."""
     args = _parse_args()
 
     _CONSOLE.print("[dim]Loading tick data ...[/dim]")
