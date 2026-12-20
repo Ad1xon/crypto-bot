@@ -5,16 +5,25 @@ Compares, per message, the work the streamer does before metrics/logging:
   * python      - PyOrderBook (pure-Python fallback)
   * crypto_core - C++ OrderBook (also computes OFI on all 20 levels)
 
+This measures order book parsing/update time for an already json.loads-ed message,
+not end-to-end latency (network, signal evaluation and order placement are not included).
+
 Usage:
+    python benchmarks/bench_orderbook.py run        # offline, uses benchmarks/l2book_sample.jsonl
     python benchmarks/bench_orderbook.py record --coins BTC ETH SOL --seconds 120
     python benchmarks/bench_orderbook.py run data/l2_recordings/l2book.jsonl
+
+l2book_sample.jsonl holds 30 real l2Book messages (10 each for BTC, ETH, SOL) taken from a
+public Hyperliquid mainnet recording made with the `record` command on 2026-11-16.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import gc
 import json
+import math
 import pathlib
 import platform
 import statistics
@@ -26,6 +35,10 @@ from crypto_quant.data_ingestion.order_book import OrderBookLike, PyOrderBook
 
 HL_WS_URL: Final[str] = "wss://api.hyperliquid.xyz/ws"
 DEFAULT_OUT_DIR: Final[pathlib.Path] = pathlib.Path("data/l2_recordings")
+DEFAULT_SAMPLE: Final[pathlib.Path] = pathlib.Path(__file__).with_name("l2book_sample.jsonl")
+# Each timed pass covers at least this many messages, so one perf_counter_ns pair
+# (tens of ns) is spread over the whole pass instead of being added to every message.
+MIN_MSGS_PER_PASS: Final[int] = 20_000
 
 Message = dict[str, Any]  # one l2Book "data" payload, as json.loads returns it
 Bbo = tuple[float, float, float, float]
@@ -89,18 +102,29 @@ def book_handler(make_book: Callable[[], OrderBookLike]) -> Handler:
     return handle
 
 
-def time_handler(make: Callable[[], Handler], messages: list[Message], repeats: int) -> list[int]:
-    """Nanoseconds per message, over `repeats` passes (after one warm-up pass)."""
-    handle = make()
-    for msg in messages:
-        handle(msg)
-    samples: list[int] = []
-    for _ in range(repeats):
-        handle = make()
-        for msg in messages:
+def time_handler(make: Callable[[], Handler], messages: list[Message], repeats: int) -> list[float]:
+    """Mean nanoseconds per message for each of `repeats` timed passes.
+
+    A pass replays the messages (repeated up to MIN_MSGS_PER_PASS) through a fresh handler and
+    is timed as a whole. One extra pass runs first as a warm-up and is discarded. GC is off
+    while timing, the same as in timeit.
+    """
+    batch = messages * math.ceil(MIN_MSGS_PER_PASS / len(messages))
+    samples: list[float] = []
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        for i in range(repeats + 1):
+            handle = make()
             t0 = time.perf_counter_ns()
-            handle(msg)
-            samples.append(time.perf_counter_ns() - t0)
+            for msg in batch:
+                handle(msg)
+            elapsed = time.perf_counter_ns() - t0
+            if i > 0:
+                samples.append(elapsed / len(batch))
+    finally:
+        if gc_was_enabled:
+            gc.enable()
     return samples
 
 
@@ -114,11 +138,6 @@ def count_mismatches(handlers: dict[str, Handler], messages: list[Message]) -> d
             if handlers[name](msg) != expected:
                 mismatches[name] += 1
     return mismatches
-
-
-def percentile(samples: list[int], q: float) -> float:
-    ordered = sorted(samples)
-    return float(ordered[min(len(ordered) - 1, int(q * len(ordered)))])
 
 
 def run(path: pathlib.Path, repeats: int) -> None:
@@ -136,24 +155,26 @@ def run(path: pathlib.Path, repeats: int) -> None:
         import crypto_core
 
         makers["crypto_core"] = lambda: book_handler(crypto_core.OrderBook)
+        print(f"crypto_core {crypto_core.__version__} from {crypto_core.__file__}")
     except ImportError:
         print("crypto_core not installed, skipping the C++ order book\n")
 
     mismatches = count_mismatches({name: make() for name, make in makers.items()}, messages)
     results = {name: time_handler(make, messages, repeats) for name, make in makers.items()}
-    legacy_mean = statistics.fmean(results["legacy"])
+    legacy_median = statistics.median(results["legacy"])
 
-    print(f"{len(messages)} messages from {path}, {repeats} passes")
+    per_pass = len(messages) * math.ceil(MIN_MSGS_PER_PASS / len(messages))
+    print(f"{len(messages)} messages from {path}, replayed to {per_pass} per pass, {repeats} timed passes")
     print(f"Python {platform.python_version()} on {platform.machine()} ({platform.system()})\n")
-    print("| implementation | mean [us] | p50 [us] | p99 [us] | msgs/s | speedup | BBO mismatches |")
+    print("| implementation | median [us/msg] | min [us/msg] | max [us/msg] | msgs/s | speedup | BBO mismatches |")
     print("|---|---:|---:|---:|---:|---:|---:|")
     for name, samples in results.items():
-        mean = statistics.fmean(samples)
+        median = statistics.median(samples)
         print(
-            f"| {name} | {mean / 1e3:.2f} | {percentile(samples, 0.5) / 1e3:.2f} "
-            f"| {percentile(samples, 0.99) / 1e3:.2f} | {1e9 / mean:,.0f} "
-            f"| {legacy_mean / mean:.1f}x | {mismatches.get(name, 0)} |"
+            f"| {name} | {median / 1e3:.2f} | {min(samples) / 1e3:.2f} | {max(samples) / 1e3:.2f} "
+            f"| {1e9 / median:,.0f} | {legacy_median / median:.2f}x | {mismatches.get(name, 0)} |"
         )
+    print("\nPer-pass mean time per message; speedup is legacy median / implementation median.")
 
 
 def main() -> None:
@@ -166,7 +187,7 @@ def main() -> None:
     rec.add_argument("--out", type=pathlib.Path, default=DEFAULT_OUT_DIR / "l2book.jsonl")
 
     bench = sub.add_parser("run", help="replay a recording through all order books")
-    bench.add_argument("path", type=pathlib.Path)
+    bench.add_argument("path", type=pathlib.Path, nargs="?", default=DEFAULT_SAMPLE)
     bench.add_argument("--repeats", type=int, default=20)
 
     args = parser.parse_args()
