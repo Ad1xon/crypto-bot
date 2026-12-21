@@ -272,12 +272,18 @@ GEX data source: Deribit (BTC and ETH options, USD-settled).
 
 ---
 
-## Deployment Target (Planned)
+## Deployment
 
-| Component     | Target                                                  |
-|---------------|---------------------------------------------------------|
-| Runtime       | Docker container                                        |
-| VPS region    | Tokyo (AWS/Vultr) — co-located with HL matching engine  |
-| Orchestration | `systemd` or Docker Compose                             |
-| Secrets       | `.env` mounted as volume                                |
-| Monitoring    | Discord alerts + `app.log`                              |
+Current setup, see the Deployment section in `README.md` and ADR-0001/0003/0004.
+
+| Component     | Setup                                                                      |
+|---------------|----------------------------------------------------------------------------|
+| Runtime       | Docker image (multi-stage, non-root) published to GHCR                     |
+| Host          | Single Hetzner Cloud VM (`cx22`, `fsn1` by default), created by Terraform  |
+| Configuration | Ansible: OS hardening, Docker install, compose deploy                      |
+| Orchestration | Docker Compose, `restart: unless-stopped`, stop-then-start deploys         |
+| Secrets       | `.env` on the host (not in the image), Discord webhook as a Compose secret |
+| Monitoring    | Prometheus + Grafana, Alertmanager to Discord, JSON logs to stdout         |
+
+Setting the Terraform `location` to `sin` (Singapore, the Hetzner location closest to
+Hyperliquid's Tokyo validators) lowers network latency, but it is not the default.
