@@ -75,12 +75,13 @@ async def test_live_signal_engine_macro_gate():
         macro_filter=macro_filter,
     )
 
-    # Fill window with dummy ticks to pass _MIN_TICKS
+    # Fill the window so the next tick reaches the detector
     now_ms = int(now.timestamp() * 1000)
-    for i in range(120):
+    n_ticks = engine._min_ticks
+    for i in range(n_ticks):
         engine._window.append(
             {
-                "timestamp_ms": now_ms - 120 + i,
+                "timestamp_ms": now_ms - n_ticks + i,
                 "price": 60000.0,
                 "cvd": 1.0,
                 "ofi": 0.5,
@@ -98,5 +99,6 @@ async def test_live_signal_engine_macro_gate():
 
     engine.process_tick(now_ms, 60000.0, 1.0, 0.5)
 
-    # execute_signal should NOT have been called because macro blackout blocked it!
+    # The signal reached the gate, and the macro blackout blocked execution
+    engine._detector.detect_cvd_divergence.assert_called_once()
     mock_exec.execute_signal.assert_not_called()
