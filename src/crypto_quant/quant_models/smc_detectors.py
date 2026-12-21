@@ -32,6 +32,8 @@ from __future__ import annotations
 import time
 from typing import Final
 
+import numpy as np
+import numpy.typing as npt
 import pandas as pd
 
 _BULLISH_LABEL: Final[str] = "BULLISH_ABSORPTION"
@@ -81,6 +83,15 @@ class MicrostructureDetector:
         self._cvd_z_threshold: float = cvd_z_threshold
         self._price_tolerance: float = price_tolerance
 
+    @property
+    def divergence_window(self) -> int:
+        return self._divergence_window
+
+    @property
+    def min_history_ticks(self) -> int:
+        """Rows needed before the newest row's trailing std uses a full window of deltas."""
+        return 2 * self._divergence_window + 1
+
     def smooth_ofi(self, df: pd.DataFrame) -> pd.DataFrame:
         """Return a copy of *df* with an ``ofi_smooth`` column appended.
 
@@ -108,7 +119,9 @@ class MicrostructureDetector:
            :meth:`_deduplicate_signals`) so each absorption event appears once.
 
         If ``ofi_smooth`` is absent from *df*, :meth:`smooth_ofi` is called
-        automatically before scanning.
+        automatically before scanning.  ``timestamp_ms`` must be non-decreasing,
+        otherwise ``ValueError`` is raised: diffs and rolling windows assume row
+        order is time order.
 
         Returns a DataFrame containing only the flagged signal rows.  Columns:
         ``timestamp_ms``, ``dt``, ``price``, ``cvd``, ``ofi_smooth``,
@@ -119,6 +132,8 @@ class MicrostructureDetector:
         moment absorption signals are materialised — the start of the live
         latency stack (signal → fill).
         """
+        if not df["timestamp_ms"].is_monotonic_increasing:
+            raise ValueError("timestamp_ms must be sorted in non-decreasing order")
         working: pd.DataFrame = df if "ofi_smooth" in df.columns else self.smooth_ofi(df)
 
         price_delta: pd.Series = working["price"].diff(self._divergence_window)
@@ -128,6 +143,7 @@ class MicrostructureDetector:
         price_std: pd.Series = self._trailing_std(price_delta)
 
         # NaN z-scores (warm-up, zero std) compare False, so those rows are never flagged.
+        # A flat price window therefore gives no signal rather than an epsilon-scaled z-score.
         cvd_z: pd.Series = cvd_delta / cvd_std
         price_z: pd.Series = price_delta / price_std
 
@@ -150,7 +166,8 @@ class MicrostructureDetector:
         result["cvd_delta"] = cvd_delta.loc[detected].to_numpy()
         result["signal"] = signal_col.loc[detected].to_numpy()
 
-        deduped: pd.DataFrame = self._deduplicate_signals(result).reset_index(drop=True)
+        positions: npt.NDArray[np.intp] = np.flatnonzero(detected.to_numpy())
+        deduped: pd.DataFrame = self._deduplicate_signals(result, positions).reset_index(drop=True)
         if not deduped.empty:
             deduped["signal_ts"] = time.perf_counter()
         else:
@@ -161,24 +178,26 @@ class MicrostructureDetector:
         """Rolling std of the previous ``divergence_window`` deltas, NaN where undefined.
 
         ``shift(1)`` keeps the current delta out of its own threshold: a large
-        move would otherwise inflate the std it is compared against.  The live
-        engine keeps 150 ticks, so after ``diff(100)`` only ~50 deltas exist
-        there; ``min_periods`` of a fifth of the window (20 by default) keeps
-        live signals possible while still requiring some history.
+        move would otherwise inflate the std it is compared against.  A full
+        window needs ``min_history_ticks`` rows; before that, ``min_periods`` of
+        a fifth of the window (20 by default) still requires some history.
         """
         window: int = self._divergence_window
         std: pd.Series = delta.rolling(window=window, min_periods=max(2, window // 5)).std().shift(1)
         return std.where(std > 0.0)
 
-    def _deduplicate_signals(self, df: pd.DataFrame) -> pd.DataFrame:
+    def _deduplicate_signals(self, df: pd.DataFrame, positions: npt.NDArray[np.intp]) -> pd.DataFrame:
         """Collapse consecutive same-type clusters into their first row.
 
-        Two adjacent rows belong to the same cluster when they are consecutive
-        in the *original* DataFrame positional index (no gap) and share the
-        same signal label.  The first row of each cluster is kept: whether a
-        row starts a cluster depends only on the row before it, so the output
-        is known at that tick (picking e.g. the largest ``cvd_delta`` in the
-        cluster would need the ticks after it).
+        *positions* are the row positions of *df*'s rows in the frame they were
+        filtered from.  Two rows belong to the same cluster when their positions
+        are adjacent and they share the same signal label, so the index labels
+        (integer, datetime, with gaps) do not matter.
+
+        The first row of each cluster is kept: whether a row starts a cluster
+        depends only on the row before it, so the output is known at that tick
+        (picking e.g. the largest ``cvd_delta`` in the cluster would need the
+        ticks after it).
 
         This prevents a single prolonged absorption episode — which may span
         dozens of 100 ms ticks — from producing dozens of near-identical rows
@@ -187,6 +206,7 @@ class MicrostructureDetector:
         if df.empty:
             return df
 
-        original_positions: pd.Series = df.index.to_series()
-        is_new_cluster: pd.Series = (original_positions.diff().fillna(2) > 1) | df["signal"].ne(df["signal"].shift())
-        return df.loc[is_new_cluster.to_numpy()]
+        labels: npt.NDArray[np.object_] = df["signal"].to_numpy()
+        is_new_cluster: npt.NDArray[np.bool_] = np.ones(len(df), dtype=bool)
+        is_new_cluster[1:] = (np.diff(positions) != 1) | (labels[1:] != labels[:-1])
+        return df.iloc[is_new_cluster]

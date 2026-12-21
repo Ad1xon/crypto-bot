@@ -1,7 +1,7 @@
 """Real-time SMC signal engine with paper trading simulator.
 
 ``PaperTrader`` — simulated position manager with trailing SL, TP, fees, and
-cooldown. ``LiveSignalEngine`` — rolling 150-tick deque fed through
+cooldown. ``LiveSignalEngine`` — rolling tick deque (sized from the detector's window) fed through
 MicrostructureDetector → SuperConfluenceFilter (VWAP + GEX) → ExecutionEngine.
 """
 
@@ -32,8 +32,9 @@ from crypto_quant.quant_models.super_confluence import (
 )
 
 _LOG: Final[logging.Logger] = logging.getLogger(__name__)
-_DEQUE_MAXLEN: Final[int] = 150
-_MIN_TICKS: Final[int] = 110
+# Ticks kept beyond detector.min_history_ticks. Dedup also reads the previous row's signal,
+# so that row needs a full std window as well; the rest is margin.
+_DEQUE_SLACK: Final[int] = 50
 _BULLISH: Final[str] = "BULLISH_ABSORPTION"
 _BEARISH: Final[str] = "BEARISH_ABSORPTION"
 
@@ -458,7 +459,10 @@ class LiveSignalEngine:
         self._macro_filter: MacroCalendarFilter | None = macro_filter
         self._sentiment_analyzer: CryptoSentimentAnalyzer | None = sentiment_analyzer
         self._audit_logger: SignalAuditLogger | None = audit_logger
-        self._window: collections.deque[dict] = collections.deque(maxlen=_DEQUE_MAXLEN)
+        # Start evaluating only once the newest tick's std uses a full window of deltas
+        # (201 ticks for divergence_window=100), the same as mid-stream in the backtest.
+        self._min_ticks: int = self._detector.min_history_ticks
+        self._window: collections.deque[dict] = collections.deque(maxlen=self._min_ticks + _DEQUE_SLACK)
         self._tick_task: asyncio.Task[None] | None = None
         self._signal_task: asyncio.Task[None] | None = None
 
@@ -490,6 +494,12 @@ class LiveSignalEngine:
         if self._tick_task is None or self._tick_task.done():
             self._tick_task = asyncio.create_task(self.execution_engine.update_tick(price, current_time))
 
+        # The detector rejects unsorted timestamps; drop the tick here instead of raising
+        # inside the websocket receive loop.
+        if self._window and timestamp_ms < self._window[-1]["timestamp_ms"]:
+            _LOG.warning("[LIVE SIGNAL ENGINE] Dropping out-of-order tick %d from the signal window.", timestamp_ms)
+            return
+
         self._window.append(
             {
                 "timestamp_ms": timestamp_ms,
@@ -508,7 +518,7 @@ class LiveSignalEngine:
         if self.execution_engine.is_on_cooldown(current_time):
             return
 
-        if len(self._window) < _MIN_TICKS:
+        if len(self._window) < self._min_ticks:
             return
 
         with metrics.SIGNAL_EVAL_SECONDS.time():

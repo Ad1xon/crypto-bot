@@ -64,8 +64,7 @@ class TestSignalTimestamp:
         signals = detector.smooth_ofi(df)
         signals = detector.detect_cvd_divergence(signals)
         after: float = time.perf_counter()
-        if signals.empty:
-            pytest.skip("synthetic frame produced no absorption events")
+        assert not signals.empty, "synthetic frame should produce absorption events"
         assert "signal_ts" in signals.columns
         assert signals["signal_ts"].notna().all()
         assert float(signals["signal_ts"].iloc[-1]) >= before
